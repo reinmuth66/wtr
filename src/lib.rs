@@ -9,6 +9,7 @@ pub mod icons;
 pub mod kind;
 pub mod loader;
 pub mod state;
+pub mod status;
 pub mod text_doc;
 pub mod theme;
 pub mod view;

@@ -4,11 +4,13 @@
 
 Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 で作ったが、2026-11-26 に外した (利用者の判断。下の「作業履歴 (外した)」)。
 
+2026-12-01 に、herdr での運用に合わせて直した (段階 3)。herdr では、`wtr` は preview の `stack` の枠ではなく普通の pane で `wtr --state ~/.config/herdr-app/data/wtr/state.json` として動き、terminal-browser も別の普通の pane で動く。`--on-browse` を外し、開く依頼を状態ファイルで受け、開いた結果を `status.json` で返す。
+
 ## 意図
 
-- herdr の preview の枠に常駐させ、エージェントの作業を左で確かめ、右で指示を出す使い方を支える。herdr の mod の部品では、j/k のスクロール、本物の色付け、同じ画面で nvim を開くことが難しかったので、ターミナルの道具として作り直す
+- herdr の pane に常駐させ、エージェントの作業を確かめながら指示を出す使い方を支える。herdr の mod の部品では、j/k のスクロール、本物の色付け、同じ画面で nvim を開くことが難しかったので、ターミナルの道具として作り直す
 - herdr には依存しない。入力は状態ファイル 1 つで、herdr の中では dotfiles の mod がそれを書く。herdr の外でも、状態ファイルを書けば同じように使える
-- ブラウザーは端末で動く terminal-browser を preview の `stack` の別の枠に常駐させ、エージェントの操作 (playwright-mcp の代わり。別の Chrome の窓が立ち上がらない) と、人が HTML の見た目を確かめることを同じブラウザーで行う (dotfiles Issue #91)。`wtr` は、表示中の HTML をそのブラウザーに開かせる
+- ブラウザーは端末で動く terminal-browser を別の pane に常駐させ、エージェントの操作 (playwright-mcp の代わり。別の Chrome の窓が立ち上がらない) と、人が HTML の見た目を確かめることを同じブラウザーで行う (dotfiles Issue #91)。`wtr` は、表示中の HTML をそのブラウザーに開かせる
 
 ## 目標
 
@@ -19,18 +21,24 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 4. タブごとに表示の位置を覚える
 
 段階 2:
-5. `O` で HTML のファイルを terminal-browser に開かせる (下の「ブラウザーに開かせるとき」と `--on-browse`)
+5. `O` で HTML のファイルを terminal-browser に開かせる (下の「ブラウザーに開かせるとき」)
+
+段階 3 (2026-12-01):
+6. テキスト系でないファイル (画像、PDF、Office など) は nvim で開かず、macOS の `open` に渡す
+7. 開く依頼を状態ファイルの `open` で受け、開いた結果を `status.json` に書く (tree が `hc keys` でキーを送ったり、子プロセスを見張ったりしなくて済むように)
+8. `--on-browse` を外し、`--terminal-browser <cmd>` で terminal-browser の代わりに呼ぶプログラムを受ける
 
 ## 目標にしないこと
 
-- git graph。herdr の mod が受け持つ (同じ preview の枠を `stack` で切り替えて使う)
-- gh-dash を開くこと。preview の `stack` は git graph (mod)、`wtr`、gh-dash、terminal-browser の 4 つを切り替える。gh-dash は `stack` の別の枠に常駐し、herdr のタブを切り替えると、そのタブの cwd で dotfiles が起動し直す (作業中のリポジトリに絞るため。2026-11-23 の判断)。`wtr` は関わらない。`stack` でどの枠を出していたかは、Herdr.app では herdr のタブごとではなく、レイアウトに 1 つだけ覚えられる (`layouts/.state/`。2026-11-23 に資料で確かめた)。タブごとに覚えるなら dotfiles の mod が受け持つ
+- git graph。herdr の mod が受け持つ
+- gh-dash を開くこと。dotfiles が別に動かす。`wtr` は関わらない
 - Claude Code の作業履歴 (道具の呼び出しとユーザーの指示) を出すこと。2026-11-26 に外した (下の「作業履歴 (外した)」)
 - ファイルを選ぶ機能 (ファイルの一覧、検索)。選ぶのは状態ファイルを書く側 (herdr の tree など) の受け持ち
 - PDF、Office、3MF、KiCad の縮小画像と、圧縮ファイルの中身の一覧。種類と大きさだけを出す
 - Markdown の整形 (glow のような表示)。段階 1 ではテキストとして色付けする
 - HTML の描画。HTML はコードとして出し、見た目は terminal-browser で見る
-- herdr の枠の切り替え。ブラウザーに開かせたあとの切り替えは、設定で渡すコマンド (`--on-browse`) に任せる
+- herdr の pane の切り替え。開いた結果は `status.json` で知らせ、どの pane を出すかは状態ファイルを書く側 (dotfiles の tree) が決める
+- herdr を知ること。herdr の中で動くブラウザーだけに絞るのは、`--terminal-browser` に渡すラッパー (dotfiles) が受け持つ
 - terminal-browser を起動すること。ブラウザーは外 (dotfiles) が常駐させる
 - crates.io への公開
 
@@ -48,7 +56,7 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 - dotfiles (nix-darwin + home-manager) から、nix でこのリポジトリをビルドして入れる。nix でビルドできる形 (Cargo.lock を置く) にする
 - 色は catppuccin-macchiato に揃える
 - アイコンは Nerd Font のマークを使う。固定の文言は英語かマークにし、日本語を使わない
-- 同じ画面で開く外のツール: nvim、csvlens、fx。ブラウザーに開かせるのに terminal-browser。どれも dotfiles 側が nix で入れる。見つからなければ、その旨を出して何もしない
+- 同じ画面で開く外のツール: nvim、csvlens、fx。ブラウザーに開かせるのに terminal-browser。どれも dotfiles 側が nix で入れる。csvlens と fx が見つからなければ nvim で開く。nvim が見つからなければ、その旨を出して何もしない。テキスト系でないファイルは macOS の `open` に渡す
 - terminal-browser について 2026-11-23 に Herdr.app (herdr-core) で確かめたこと (v0.15.9):
   - 分割しない `terminal-browser open <url>` で、枠の中にページが画像で出て、操作できる
   - Herdr.app のターミナルは `TERM_PROGRAM=ghostty` を名乗るため、terminal-browser は Ghostty 本体を AppleScript で操作しようとし、`ls` や `action` が `Ghostty is not running` で失敗する。`TERM_PROGRAM` を外して呼べば通る。terminal-browser の herdr 連携 (`HERDR_PANE_ID`) は Herdr.app では効かない
@@ -76,27 +84,46 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 
 | 案 | 結果 |
 |---|---|
-| **枠を分ける** (terminal-browser を `stack` の別の枠に常駐させ、`wtr` は開かせるだけ) | **採る**。人とエージェントが同じブラウザーを見るので、エージェントのテストの画面もそのまま確かめられる |
+| **枠を分ける** (terminal-browser を別の pane に常駐させ、`wtr` は開かせるだけ) | **採る**。人とエージェントが同じブラウザーを見るので、エージェントのテストの画面もそのまま確かめられる |
 | `wtr` の中で開く (nvim と同じく一時停止して terminal-browser を開く) | 採らない。閉じるとブラウザーも終わり、エージェントが使うブラウザーと別物になる |
 
 ## 決めたこと
 
 ### 起動と入力
 
-- `wtr --state <path>`: 状態ファイルを見張る (herdr の中の使い方)
-- `--on-browse <cmd>`: ブラウザーに開かせたあとに実行するコマンド (どの起動の形にも付けられる)
+- `wtr --state <path>`: 状態ファイルを見張る (herdr の中の使い方。herdr では普通の pane で `wtr --state ~/.config/herdr-app/data/wtr/state.json` として動かす)
+- `--terminal-browser <cmd>`: terminal-browser の代わりに呼ぶプログラム (どの起動の形にも付けられる)。省くと `terminal-browser`。`/` を含めばそのパス、含まなければ `PATH` から探す。`wtr` は `<cmd> ls --all --json` と `<cmd> action ...` をこれで呼ぶ。herdr の中では、dotfiles が「環境変数を外し、`ls` の結果を herdr の tty で動くブラウザーだけに絞る」ラッパーを渡す
 - `wtr <file>`: そのファイルを表示する (herdr の外の使い方。状態ファイルなしで動く)
+- `--on-browse` は 2026-12-01 に外した (herdr の `stack` の枠を切り替えるためのもので、使わなくなった。下の `status.json` の `browsed` が代わり)
 - 状態ファイルは JSON。
 
 ```json
-{ "tab": "<タブを表す文字>", "file": "/abs/path" }
+{ "tab": "<タブを表す文字>", "file": "/abs/path", "open": { "how": "editor", "id": 3 } }
 ```
 
 - `tab`: この値ごとに、ファイルの表示のスクロール位置を覚える。位置はタブの中でファイルごとに覚え、同じタブで前に見たファイルに戻ったら前の位置から出す。値が変わったら、その値の状態に切り替える。無ければ 1 つの状態だけを持つ
 - `file`: ファイルの表示に出すもの。フォルダなら、中に README (`README.md`、`readme.md`、`README.markdown`、`README` の順、大文字と小文字を区別しない) があればそれを出し、なければ表示を変えない
+- `open`: 開く依頼 (省ける)。`how` は `editor` (`o` と同じ) か `viewer` (`O` と同じ)、`id` は 0 以上の整数
+  - `id` が前に見た値と変わったときだけ、`file` を読み込んで表示を切り替えてから開く。同じ `id` は二度実行しない。`open` が無い書き込みは表示だけで、覚えた `id` は忘れない
+  - 起動したときに状態ファイルに既にある `id` は、実行済みとして扱う (起動し直しで勝手に開かない)
+  - 開けないときは `status.json` に `failed` を書く: `file` が無い (`no such file`)、フォルダに README が無く表示が別のファイルのまま (`nothing to open`)、読み込みを待つ間に表示が別のファイルに移った、または次の依頼が来た (`superseded`)
+  - `how` が `editor` / `viewer` でない、`id` が整数でないなど、型の合わない `open` は、壊れた状態ファイルと同じ扱いにする (直前の内容のまま待つ)
 - `session` など、ほかのキーは読まない。作業履歴を出していたころの dotfiles の mod が `session` を書いていても、そのまま動く
 - `file` が無い、読めない、壊れているときは、「なし」を表すマークと短い英語 (`no file`) を出す。状態ファイルが壊れている (書きかけ) ときは、直前の内容のまま待つ
 - 状態ファイルを書くのは外 (herdr の中では dotfiles の mod)。`wtr` は読むだけ
+- 状態ファイルの見張りで動いているときは、開くたびに、状態ファイルと同じフォルダに `status.json` を書く (一時ファイルに書いて rename する)。`wtr <file>` のときは書かない
+
+```json
+{ "open": { "id": 3, "phase": "started", "message": "..." } }
+```
+
+- `id`: 依頼の `id`。キーで開いたときは `null`
+- `phase`:
+  - `started`: 同じ端末で TUI のツール (nvim、csvlens、fx) を始めた。`ended`: それが終わり、TUI に戻った
+  - `external`: macOS の `open` に渡した (ブラウザーが動いていないときの HTML を含む)
+  - `browsed`: terminal-browser に開かせた
+  - `failed`: 開けなかった。`message` に理由 (`nvim not found`、`no such file`、terminal-browser の誤りの 1 行目など)
+- `message` は `failed` のときだけ書く
 
 ### ファイルの表示 (段階 1)
 
@@ -110,7 +137,7 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 
 - 種類の分け方は yazi の標準に揃える。yazi は `file -bL --mime-type` の MIME で分ける (`text/*` はコード、`application/json` と `application/ndjson` は JSON、`image/*` は画像、それ以外は種類と大きさ)。これに従い、UTF-8 でないテキスト (Shift_JIS、Latin-1) と BOM 付き UTF-16 はテキストとして出し (UTF-16 は文字に直す)、拡張子の無い JSON は JSON として出す。上の表が名指しする CSV、TSV、KiCad は、`file(1)` の判定より上の表を優先する。YAML はコードとして出す。jsonl は JSON として色付けする (2026-11-20 に yazi の標準の設定と `file(1)` の結果を確かめた)
 - 大きなファイル: 色付けは画面に見える範囲まで先に行い、残りは後回しにする。一定の大きさ (作る人が決める。目安 数 MB) を超えたら色なしで出す
-- 見出しの段 (種類のマークとファイル名) は出さない。wtr はプレビューを出すことだけを受け持つ。知らせ (`fx not found` など) は、あるときだけ 1 行目の右端に、文字の幅だけ重ねて出す (左の中身は隠さない)。次のキーか、3 秒経ったら消す。tree の仕様によっては見出しを戻すので、コードはコメントアウトで残す (Issue #1、2026-11-24 の判断)
+- 見出しの段 (種類のマークとファイル名) は出さない。wtr はプレビューを出すことだけを受け持つ。知らせ (`nvim not found` など) は、あるときだけ 1 行目の右端に、文字の幅だけ重ねて出す (左の中身は隠さない)。次のキーか、3 秒経ったら消す。tree の仕様によっては見出しを戻すので、コードはコメントアウトで残す (Issue #1、2026-11-24 の判断)
 - ファイルが書き換わったら出し直す。スクロールの位置はできるだけ保つ
 
 ### 作業履歴 (外した)
@@ -126,23 +153,37 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 | `j` / `k`、`↓` / `↑` | 1 行ずつスクロール |
 | `ctrl-d` / `ctrl-u` | 半画面ずつ |
 | `gg` / `G` | 先頭 / 末尾 |
-| `o` / `Enter` | nvim で開く |
-| `O` | 専用のツールで開く。CSV は csvlens、TSV は `csvlens -t`、JSON は fx、HTML はブラウザー (`file://`)、それ以外は nvim |
+| `o` / `Enter` | テキスト系は nvim で開く。それ以外は `open` に渡す |
+| `O` | 専用のツールで開く。下の「外のツールを開く」の表のとおり |
 | `q` / `ctrl-c` | 終了 |
 
 ### 隠れている間
 
-- herdr では、preview の枠を git graph の mod と `stack` で切り替える。隠れている間も `wtr` のプロセスは動き続ける (2026-11-20 の試作で確かめた)。状態ファイルとファイルの読み込みは続け、表示に戻ったときに最新になっているようにする
-- herdr では、preview の枠ごと隠すこともある (`layout.toggle:preview-area`)。そのときも同じく読み込みを続け、表示に戻ったら描き直す。herdr のターミナルのプロセスは窓ではなく herdr-core (hc) が持ち、窓を閉じても動き続ける。どこにも表示していない hc のターミナルでもプロセスが止まらないことを、2026-11-20 に確かめた。そのため、枠ごと隠してもプロセスは動き続ける
+- herdr では、`wtr` の pane が隠れることがある (別のタブを出す、枠を畳む)。隠れている間も `wtr` のプロセスは動き続ける (2026-11-20 の試作で確かめた)。状態ファイルとファイルの読み込みは続け、表示に戻ったときに最新になっているようにする
+- herdr のターミナルのプロセスは窓ではなく herdr-core (hc) が持ち、窓を閉じても動き続ける。どこにも表示していない hc のターミナルでもプロセスが止まらないことを、2026-11-20 に確かめた。表示に戻ったら描き直す
 - 画面の大きさが変わったとき (表示に戻ったときを含む) は、画像も含めて描き直す (設計者の判断)
 
 ### 外のツールを開く
 
-- 開くときは TUI を一時停止し (画面を元に戻して)、同じターミナルでツールを動かす。ツールが終わったら TUI に戻り、画面を描き直す
+開き先 (テキスト系は、種類の分け方でテキスト、コード、Markdown、CSV、TSV、JSON、HTML になるもの):
+
+| 種類 | `o` / `Enter` (`editor`) | `O` (`viewer`) |
+|---|---|---|
+| テキスト、コード、Markdown | nvim | nvim |
+| CSV | nvim | csvlens (無ければ nvim) |
+| TSV | nvim | `csvlens -t` (無ければ nvim) |
+| JSON | nvim | fx (無ければ nvim) |
+| HTML | nvim | terminal-browser (下の「ブラウザーに開かせるとき」)。ブラウザーが 1 つも動いていなければ `open` |
+| 画像、PDF、Office、その他 (種類と大きさだけを出しているもの) | `open` | `open` |
+
+- TUI のツール (nvim、csvlens、fx) を開くときは TUI を一時停止し (画面を元に戻して)、同じターミナルでツールを動かす。ツールが終わったら TUI に戻り、画面を描き直す
 - 作業ディレクトリは、ファイルのあるリポジトリの根 (分かれば)、無ければファイルのフォルダ
+- `open <path>` は TUI を止めずに渡し、終わりを待たない (子は裏で回収する)
+- 表示中のファイルが消えている (`no file` を出している) ときは開かず、`no such file` を知らせる
 
 ブラウザーに開かせるとき (TUI は止めない):
 
+- 呼ぶのは `--terminal-browser` のプログラム (省くと `terminal-browser`)。以下の `terminal-browser` はそれを指す
 - `TERM_PROGRAM` を外して `terminal-browser ls --all --json` で動いているブラウザーを探し、`wtr` 専用のタブ 1 つにページを開く。ローカルのファイルは `file:///abs/path` にする
   - 専用のタブを分けるのは、エージェントがテストに使うタブを上書きしないため (人とエージェントが同じブラウザーを使うので、アクティブなタブを開き直すと互いのページを消し合う。2026-11-23 の判断)
   - 初回は `terminal-browser action --browser <key> -- open <url>` で新しいタブを作り、返事の `openedTab` (tab id) をブラウザーの key と組で覚える
@@ -152,9 +193,8 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
   - 覚えたタブが `ls` に無い (閉じられた)、またはブラウザーの key が変わったときは、初回と同じく作り直す
   - 覚えるのはプロセスの中だけ (`wtr` を起動し直したら、新しいタブを作る)
   - 専用のタブは状態ファイルの `tab` の値ごとに 1 つ持つ (タブごとの表示の位置と同じ考え方。2026-11-23 の判断)。`tab` の値が変わったら、その値のブラウザーのタブがあれば前に出す (`--follow` は `--` のあとに命令が要るので、ページを変えない命令 `get url` を添える) (ブラウザーを見ている最中にページが変わってよい)。無ければ何もしない (`O` を押したときに作る)
-- ブラウザーが 1 つも無いときは `no browser` と出して何もしない。複数あるときは最初の 1 つにする (設計者の判断)
-- 開いたあと、`--on-browse <cmd>` が渡されていればそれを実行する (herdr の中では、dotfiles が preview の枠をブラウザーに切り替えるコマンドを渡す)。無ければ何もしない
-  - herdr の中での実現の見込み: `stack` の切り替えは Herdr.app の命令 `layout.select {stack, child}` で、`hc` には無い。外から直接は呼べないので、`--on-browse` のコマンドは mod が `watchFolder` で見張るフォルダにファイルを書き、mod が `layout.select` を呼ぶ形になる (2026-11-23 に Herdr.app の資料で確かめた。動かしてはいない。作るのは dotfiles)
+- ブラウザーが 1 つも動いていない (`ls` の `browsers` が空、またはプログラムが見つからない) ときは、`open <path>` に渡す (`status.json` は `external`)。複数あるときは最初の 1 つにする (設計者の判断)。`ls` や `action` が失敗したときは `failed` にし、誤りの 1 行目を知らせる
+- 開かせたら `status.json` に `browsed` を書く。どの pane を前に出すかは、それを読んだ dotfiles が決める
 - terminal-browser の呼び方 (`TERM_PROGRAM` の外し方、相手の選び方) は版で変わりうるので、1 か所にまとめる
 
 ### 見た目

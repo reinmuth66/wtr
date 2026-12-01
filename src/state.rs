@@ -7,6 +7,22 @@ use std::path::{Path, PathBuf};
 pub struct StateFile {
     pub tab: Option<String>,
     pub file: Option<PathBuf>,
+    pub open: Option<OpenRequest>,
+}
+
+/// A request to open `file`, carried out once per `id`.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub how: How,
+    pub id: u64,
+}
+
+/// `editor` opens like `o`, `viewer` like `O`.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    Editor,
+    Viewer,
 }
 
 /// Parse the state file. Broken, empty or mistyped content gives `None`,
@@ -76,8 +92,28 @@ mod tests {
             StateFile {
                 tab: Some("1".into()),
                 file: Some("/a".into()),
+                open: None,
             }
         );
+    }
+    #[test]
+    fn parses_open() {
+        let s = parse_state(br#"{"file":"/a","open":{"how":"viewer","id":3}}"#).unwrap();
+        assert_eq!(
+            s.open,
+            Some(OpenRequest {
+                how: How::Viewer,
+                id: 3
+            })
+        );
+        let s = parse_state(br#"{"open":{"how":"editor","id":0}}"#).unwrap();
+        assert_eq!(s.open.unwrap().how, How::Editor);
+    }
+    #[test]
+    fn mistyped_open_is_broken() {
+        assert!(parse_state(br#"{"open":{"how":"pager","id":3}}"#).is_none());
+        assert!(parse_state(br#"{"open":{"how":"editor","id":"3"}}"#).is_none());
+        assert!(parse_state(br#"{"open":{"how":"editor"}}"#).is_none());
     }
     #[test]
     fn missing_keys_are_none() {

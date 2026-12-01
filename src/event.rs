@@ -5,5 +5,6 @@ pub enum AppEvent {
     Input(ratatui::crossterm::event::Event),
     Fs(Vec<PathBuf>),
     Loaded(crate::loader::Loaded),
-    Message(String),
+    /// How an open sent to the browser thread went.
+    Opened(crate::status::OpenReport),
 }

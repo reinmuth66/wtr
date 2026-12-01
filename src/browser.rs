@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{self, Sender};
 
 use serde_json::Value;
 
 use crate::event::AppEvent;
-use crate::external::find_in_path;
+use crate::external::{find_in_path, spawn_open};
+use crate::status::{OpenReport, Phase};
 
 /// Encodes `path` as a `file://` URL, escaping spaces, `%`, `#`, and `?`.
 pub fn file_url(path: &Path) -> String {
@@ -31,12 +32,12 @@ pub fn is_html(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
 }
 
-/// Abstracts running `terminal-browser` for testing.
+/// Abstracts running `terminal-browser` (or the `--terminal-browser` command) for testing.
 pub trait Run {
     fn run(&mut self, args: &[String]) -> Result<String, String>;
 }
 
-/// Runs the real `terminal-browser` executable.
+/// Runs the real `terminal-browser` executable, or the one given in its place.
 pub struct TbRun {
     pub exe: PathBuf,
 }
@@ -65,21 +66,22 @@ impl Run for TbRun {
 pub struct Controller<R: Run> {
     run: R,
     tabs: HashMap<Option<String>, (String, u64)>,
-    on_browse: Option<String>,
 }
 
 impl<R: Run> Controller<R> {
-    pub fn new(run: R, on_browse: Option<String>) -> Self {
+    pub fn new(run: R) -> Self {
         Self {
             run,
             tabs: HashMap::new(),
-            on_browse,
         }
     }
 
-    /// Opens `url` in the browser tab associated with `tab`, creating one if needed.
-    pub fn open(&mut self, tab: Option<String>, url: &str) -> Result<(), String> {
-        let (key, ids) = self.ls()?;
+    /// Opens `url` in the browser tab associated with `tab`, creating one if
+    /// needed. Returns false, doing nothing, when no browser is running.
+    pub fn open(&mut self, tab: Option<String>, url: &str) -> Result<bool, String> {
+        let Some((key, ids)) = self.ls()? else {
+            return Ok(false);
+        };
         let existing = self
             .tabs
             .get(&tab)
@@ -114,12 +116,7 @@ impl<R: Run> Controller<R> {
         let _ = self
             .run
             .run(&str_args(&["action", "--browser", &key, "done"]));
-        result?;
-
-        if let Some(cmd) = &self.on_browse {
-            run_on_browse(cmd)?;
-        }
-        Ok(())
+        result.map(|()| true)
     }
 
     /// Brings the remembered browser tab for `tab` forward, or discards it if gone.
@@ -127,7 +124,7 @@ impl<R: Run> Controller<R> {
         let Some((saved_key, saved_id)) = self.tabs.get(&tab).cloned() else {
             return;
         };
-        let Ok((key, ids)) = self.ls() else {
+        let Ok(Some((key, ids))) = self.ls() else {
             return;
         };
         if key == saved_key && ids.contains(&saved_id) {
@@ -151,18 +148,21 @@ impl<R: Run> Controller<R> {
         }
     }
 
-    fn ls(&mut self) -> Result<(String, Vec<u64>), String> {
+    /// The first running browser's key and tab ids; `None` when none runs.
+    fn ls(&mut self) -> Result<Option<(String, Vec<u64>)>, String> {
         let raw = self.run.run(&str_args(&["ls", "--all", "--json"]))?;
         let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let browser = v
+        let Some(browser) = v
             .get("browsers")
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
-            .ok_or_else(|| String::from("no browser"))?;
+        else {
+            return Ok(None);
+        };
         let key = browser
             .get("key")
             .and_then(Value::as_str)
-            .ok_or_else(|| String::from("no browser"))?
+            .ok_or_else(|| String::from("browser without key"))?
             .to_string();
         let ids = browser
             .get("tabs")
@@ -173,7 +173,7 @@ impl<R: Run> Controller<R> {
                     .collect()
             })
             .unwrap_or_default();
-        Ok((key, ids))
+        Ok(Some((key, ids)))
     }
 }
 
@@ -187,60 +187,66 @@ fn parse_opened_tab(reply: &str) -> Option<u64> {
         .and_then(|v| v.get("openedTab").and_then(Value::as_u64))
 }
 
-fn run_on_browse(cmd: &str) -> Result<(), String> {
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        let code = status
-            .code()
-            .map_or_else(|| String::from("?"), |c| c.to_string());
-        return Err(format!("on-browse exit {code}"));
-    }
-    Ok(())
-}
-
 /// Commands sent to the background `browser` thread.
 pub enum BrowserCmd {
-    Open { tab: Option<String>, url: String },
-    Follow { tab: Option<String> },
+    /// Show `path` (as `url`); `id` is the open request's, `None` for a key.
+    Open {
+        tab: Option<String>,
+        path: PathBuf,
+        url: String,
+        id: Option<u64>,
+    },
+    Follow {
+        tab: Option<String>,
+    },
+}
+
+/// The executable for `cmd`: a path when it has a `/`, else looked up on `PATH`.
+pub fn resolve_exe(cmd: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if cmd.contains('/') {
+        let p = PathBuf::from(cmd);
+        return p.is_file().then_some(p);
+    }
+    find_in_path(cmd, path_var)
+}
+
+/// Hands `path` to `open` because no browser runs.
+fn open_instead(path: &Path, id: Option<u64>) -> OpenReport {
+    match spawn_open(path) {
+        Ok(()) => OpenReport::new(id, Phase::External),
+        Err(e) => OpenReport::failed(id, e),
+    }
 }
 
 /// Spawns the `browser` worker thread and returns its command sender.
+/// `cmd` is called in place of `terminal-browser`; every open is answered
+/// with an `AppEvent::Opened`.
 pub fn start(
     path_var: Option<OsString>,
-    on_browse: Option<String>,
+    cmd: String,
     events: Sender<AppEvent>,
 ) -> Sender<BrowserCmd> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name(String::from("browser"))
         .spawn(move || {
-            let Some(exe) = find_in_path("terminal-browser", path_var.as_deref()) else {
-                while let Ok(cmd) = rx.recv() {
-                    if matches!(cmd, BrowserCmd::Open { .. }) {
-                        let _ = events.send(AppEvent::Message(String::from(
-                            "terminal-browser not found",
-                        )));
-                    }
-                }
-                return;
-            };
-            let mut ctrl = Controller::new(TbRun { exe }, on_browse);
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    BrowserCmd::Open { tab, url } => {
-                        if let Err(e) = ctrl.open(tab, &url) {
-                            let _ = events.send(AppEvent::Message(e));
-                        }
+            // Without the program no browser can be running.
+            let mut ctrl =
+                resolve_exe(&cmd, path_var.as_deref()).map(|exe| Controller::new(TbRun { exe }));
+            while let Ok(c) = rx.recv() {
+                match c {
+                    BrowserCmd::Open { tab, path, url, id } => {
+                        let report = match ctrl.as_mut().map(|c| c.open(tab, &url)) {
+                            Some(Ok(true)) => OpenReport::new(id, Phase::Browsed),
+                            Some(Ok(false)) | None => open_instead(&path, id),
+                            Some(Err(e)) => OpenReport::failed(id, e),
+                        };
+                        let _ = events.send(AppEvent::Opened(report));
                     }
                     BrowserCmd::Follow { tab } => {
-                        ctrl.follow(tab);
+                        if let Some(c) = ctrl.as_mut() {
+                            c.follow(tab);
+                        }
                     }
                 }
             }
@@ -288,8 +294,8 @@ mod tests {
     #[test]
     fn first_open_creates_a_tab_and_remembers_it() {
         let fake = Fake::new([Ok(LS), Ok(r#"{"openedTab":5}"#), Ok("{}")]);
-        let mut ctrl = Controller::new(fake, None);
-        ctrl.open(None, "file:///x.html").unwrap();
+        let mut ctrl = Controller::new(fake);
+        assert!(ctrl.open(None, "file:///x.html").unwrap());
         assert_eq!(
             ctrl.run.calls,
             vec![
@@ -310,7 +316,7 @@ mod tests {
             Ok("{}"),
             Ok("{}"),
         ]);
-        let mut ctrl = Controller::new(fake, None);
+        let mut ctrl = Controller::new(fake);
         ctrl.open(None, "file:///x.html").unwrap();
         ctrl.run.calls.clear();
         ctrl.open(None, "https://e").unwrap();
@@ -344,7 +350,7 @@ mod tests {
             Ok(r#"{"openedTab":6}"#),
             Ok("{}"),
         ]);
-        let mut ctrl = Controller::new(fake, None);
+        let mut ctrl = Controller::new(fake);
         ctrl.open(None, "file:///x.html").unwrap();
         ctrl.run.calls.clear();
         ctrl.open(None, "https://e").unwrap();
@@ -364,7 +370,7 @@ mod tests {
             Ok(r#"{"openedTab":6}"#),
             Ok("{}"),
         ]);
-        let mut ctrl = Controller::new(fake, None);
+        let mut ctrl = Controller::new(fake);
         ctrl.open(Some("1".into()), "file:///a.html").unwrap();
         ctrl.open(Some("2".into()), "file:///b.html").unwrap();
         assert_eq!(
@@ -387,7 +393,7 @@ mod tests {
             Ok("{}"),
             Ok("{}"),
         ]);
-        let mut ctrl = Controller::new(fake, None);
+        let mut ctrl = Controller::new(fake);
         ctrl.follow(Some("1".into()));
         assert!(ctrl.run.calls.is_empty());
 
@@ -415,10 +421,35 @@ mod tests {
     }
 
     #[test]
-    fn no_browser() {
+    fn no_browser_opens_nothing() {
         let fake = Fake::new([Ok(r#"{"browsers":[]}"#)]);
-        let mut ctrl = Controller::new(fake, None);
-        assert_eq!(ctrl.open(None, "file:///x.html").unwrap_err(), "no browser");
+        let mut ctrl = Controller::new(fake);
+        assert!(!ctrl.open(None, "file:///x.html").unwrap());
+        assert_eq!(ctrl.run.calls.len(), 1);
+    }
+
+    #[test]
+    fn ls_error_is_an_error() {
+        let fake = Fake::new([Err("Ghostty is not running")]);
+        let mut ctrl = Controller::new(fake);
+        assert_eq!(
+            ctrl.open(None, "file:///x.html").unwrap_err(),
+            "Ghostty is not running"
+        );
+    }
+
+    #[test]
+    fn resolves_a_path_or_a_name() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("tb-wrapper");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let pv = Some(d.path().as_os_str());
+        assert_eq!(resolve_exe("tb-wrapper", pv), Some(exe.clone()));
+        assert_eq!(resolve_exe(exe.to_str().unwrap(), None), Some(exe));
+        assert_eq!(resolve_exe("terminal-browser", pv), None);
+        assert_eq!(resolve_exe("/no/such/tb", pv), None);
     }
 
     #[test]
@@ -426,16 +457,6 @@ mod tests {
         assert_eq!(
             file_url(Path::new("/a b/c#1.html")),
             "file:///a%20b/c%231.html"
-        );
-    }
-
-    #[test]
-    fn on_browse_runs_after_open() {
-        let fake = Fake::new([Ok(LS), Ok(r#"{"openedTab":5}"#), Ok("{}")]);
-        let mut ctrl = Controller::new(fake, Some("exit 3".into()));
-        assert_eq!(
-            ctrl.open(None, "file:///x.html").unwrap_err(),
-            "on-browse exit 3"
         );
     }
 
@@ -449,7 +470,7 @@ mod tests {
             Err("tab loading"),
             Ok("{}"),
         ]);
-        let mut ctrl = Controller::new(fake, None);
+        let mut ctrl = Controller::new(fake);
         ctrl.open(None, "file:///x.html").unwrap();
         ctrl.run.calls.clear();
         let err = ctrl.open(None, "https://e").unwrap_err();

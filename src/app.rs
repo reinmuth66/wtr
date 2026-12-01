@@ -359,6 +359,7 @@ impl App {
             KeyCode::Char('G') => self.scroll(vp, Move::Bottom),
             KeyCode::Char('o') | KeyCode::Enter => self.open_file(false),
             KeyCode::Char('O') => self.open_file(true),
+            KeyCode::Char('q') => Action::Quit,
             _ => Action::None,
         }
     }
@@ -536,11 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn q_does_not_quit_and_ctrl_c_does() {
+    fn q_and_ctrl_c_quit() {
         let mut a = new_app();
         a.set_message(Some("hello".into()));
-        assert_eq!(a.on_key(key('q'), VP), Action::None);
+        assert_eq!(a.on_key(key('x'), VP), Action::None);
         assert_eq!(a.message(), None);
+        assert_eq!(a.on_key(key('q'), VP), Action::Quit);
         assert_eq!(a.on_key(ctrl('c'), VP), Action::Quit);
     }
 

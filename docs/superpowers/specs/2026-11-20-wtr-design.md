@@ -128,8 +128,7 @@ Claude Code の作業履歴 (セッションの jsonl) の表示は、段階 2 �
 | `gg` / `G` | 先頭 / 末尾 |
 | `o` / `Enter` | nvim で開く |
 | `O` | 専用のツールで開く。CSV は csvlens、TSV は `csvlens -t`、JSON は fx、HTML はブラウザー (`file://`)、それ以外は nvim |
-
-`q` は終了しない (常駐のため。誤って閉じないよう、終了は `ctrl-c` だけにする)。
+| `q` / `ctrl-c` | 終了 |
 
 ### 隠れている間
 

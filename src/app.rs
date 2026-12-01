@@ -11,11 +11,11 @@ use image::DynamicImage;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::text::Line;
 
-use crate::browser::{file_url, is_html};
 use crate::highlight::{Highlighter, HlCache};
 use crate::kind::FileKind;
 use crate::loader::{Content, Loaded};
-use crate::state::{Target, parse_state, resolve_target};
+use crate::state::{How, OpenRequest, Target, parse_state, resolve_target};
+use crate::status::OpenReport;
 use crate::text_doc::TextDoc;
 use crate::view::{DocRows, text_width};
 use crate::wrap::{Rows, Scroll, clamp, scroll_bottom, scroll_down, scroll_up};
@@ -55,14 +55,15 @@ pub enum Action {
         path: PathBuf,
         generation: u64,
     },
+    /// Open `path`: `alt` is `O`; `id` is the open request's, `None` for a key.
     Open {
         path: PathBuf,
         kind: Option<FileKind>,
         alt: bool,
+        id: Option<u64>,
     },
-    Browse {
-        url: String,
-    },
+    /// An open that ended before reaching a tool.
+    Report(OpenReport),
     Quit,
 }
 
@@ -130,6 +131,10 @@ pub struct App {
     message: Option<(String, Instant)>,
     /// The previous key was `g`.
     g_pressed: bool,
+    /// The id of the latest open request seen; it is not carried out again.
+    open_seen: Option<u64>,
+    /// An open request waiting for its file to load.
+    open_wait: Option<(PathBuf, OpenRequest)>,
 }
 
 impl App {
@@ -145,6 +150,8 @@ impl App {
             generation: 0,
             message: None,
             g_pressed: false,
+            open_seen: None,
+            open_wait: None,
         }
     }
 
@@ -206,13 +213,30 @@ impl App {
         }
     }
 
+    /// The state file as found at start: its open request counts as done,
+    /// so starting again does not open anything.
+    pub fn on_first_state_bytes(&mut self, bytes: &[u8]) -> Vec<Action> {
+        if let Some(open) = parse_state(bytes).and_then(|s| s.open) {
+            self.open_seen = Some(open.id);
+        }
+        self.on_state_bytes(bytes)
+    }
+
     pub fn on_state_bytes(&mut self, bytes: &[u8]) -> Vec<Action> {
         let Some(state) = parse_state(bytes) else {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        let request = state.open.filter(|o| Some(o.id) != self.open_seen);
+        if let Some(o) = &state.open {
+            self.open_seen = Some(o.id);
+        }
         self.tab = state.tab;
-        let file_action = match resolve_target(state.file.as_deref()) {
+        let target = resolve_target(state.file.as_deref());
+        let missing = target == Target::Missing;
+        // A folder without README: the display keeps another file.
+        let keep = target == Target::Keep;
+        let file_action = match target {
             Target::Keep => Action::None,
             Target::Missing => {
                 self.remember();
@@ -239,10 +263,47 @@ impl App {
                 }
             }
         };
+        // The display moved away from the file a request is waiting for (a
+        // new tab reloading the same file keeps it waiting).
+        let same_file = matches!(
+            (&file_action, &self.open_wait),
+            (Action::Load { path, .. }, Some((w, _))) if path == w
+        );
+        if (missing || (file_action != Action::None && !same_file) || request.is_some())
+            && let Some((_, o)) = self.open_wait.take()
+        {
+            actions.push(Action::Report(OpenReport::failed(Some(o.id), "superseded")));
+        }
         if file_action != Action::None {
             actions.push(file_action);
         }
+        if let Some(o) = request {
+            actions.push(if missing {
+                Action::Report(OpenReport::failed(Some(o.id), "no such file"))
+            } else if keep {
+                Action::Report(OpenReport::failed(Some(o.id), "nothing to open"))
+            } else if let Some(p) = &self.pending {
+                self.open_wait = Some((p.path.clone(), o));
+                Action::None
+            } else {
+                self.open_shown(o.how == How::Viewer, Some(o.id))
+            });
+        }
+        actions.retain(|a| *a != Action::None);
         actions
+    }
+
+    /// The open request whose file has now loaded, if any. Call after
+    /// `on_loaded`.
+    pub fn take_open(&mut self) -> Option<Action> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let (path, o) = self.open_wait.take()?;
+        Some(match &self.shown {
+            Some(s) if s.path == path => self.open_shown(o.how == How::Viewer, Some(o.id)),
+            _ => Action::Report(OpenReport::failed(Some(o.id), "superseded")),
+        })
     }
 
     /// Loads `path` for `tab`, starting where that tab last left it.
@@ -357,8 +418,8 @@ impl App {
                 }
             }
             KeyCode::Char('G') => self.scroll(vp, Move::Bottom),
-            KeyCode::Char('o') | KeyCode::Enter => self.open_file(false),
-            KeyCode::Char('O') => self.open_file(true),
+            KeyCode::Char('o') | KeyCode::Enter => self.open_shown(false, None),
+            KeyCode::Char('O') => self.open_shown(true, None),
             KeyCode::Char('q') => Action::Quit,
             _ => Action::None,
         }
@@ -371,16 +432,23 @@ impl App {
         Action::None
     }
 
-    fn open_file(&self, alt: bool) -> Action {
+    /// Opens the shown file. A key with nothing shown does nothing; a
+    /// request (`id`) is always answered.
+    fn open_shown(&self, alt: bool, id: Option<u64>) -> Action {
         match &self.shown {
-            Some(s) if alt && is_html(&s.path) => Action::Browse {
-                url: file_url(&s.path),
-            },
+            // An unreadable file also loads as `Missing`; only a gone one is refused.
+            Some(Shown {
+                body: Body::Missing,
+                path,
+                ..
+            }) if !path.exists() => Action::Report(OpenReport::failed(id, "no such file")),
             Some(s) => Action::Open {
                 path: s.path.clone(),
                 kind: Some(s.kind),
                 alt,
+                id,
             },
+            None if id.is_some() => Action::Report(OpenReport::failed(id, "no file")),
             None => Action::None,
         }
     }
@@ -790,6 +858,7 @@ mod tests {
             path: f[0].clone(),
             kind: Some(FileKind::Text),
             alt,
+            id: None,
         };
         assert_eq!(a.on_key(key('o'), VP), open(false));
         assert_eq!(
@@ -817,26 +886,123 @@ mod tests {
         assert_eq!(line(&a), 90);
     }
 
+    fn open_state(file: &Path, how: &str, id: u64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "tab": "1", "file": file, "open": { "how": how, "id": id }
+        }))
+        .unwrap()
+    }
+
+    fn opened(path: &Path, alt: bool, id: u64) -> Action {
+        Action::Open {
+            path: path.to_path_buf(),
+            kind: Some(FileKind::Text),
+            alt,
+            id: Some(id),
+        }
+    }
+
+    fn failed(id: u64, m: &str) -> Action {
+        Action::Report(OpenReport::failed(Some(id), m))
+    }
+
     #[test]
-    fn html_goes_to_the_browser() {
-        let d = tempfile::tempdir().unwrap();
-        let html = d.path().join("a.html");
-        std::fs::write(&html, "<p>hi</p>").unwrap();
+    fn open_request_loads_then_opens_once() {
+        let (_d, f) = files(2);
         let mut a = new_app();
-        show(&mut a, Some("1"), &html, 1);
+        show(&mut a, Some("1"), &f[0], 10);
+        // Another file: it loads first, and opens once loaded.
+        let (path, generation) = take_load(a.on_state_bytes(&open_state(&f[1], "viewer", 3)));
+        assert_eq!(path, f[1]);
+        assert_eq!(a.take_open(), None);
+        assert!(a.on_loaded(text_loaded(&path, generation, 10), VP));
+        assert_eq!(a.take_open(), Some(opened(&f[1], true, 3)));
+        assert_eq!(a.take_open(), None);
+        // The same id again (a rewrite, a resync) does nothing.
+        assert!(a.on_state_bytes(&open_state(&f[1], "viewer", 3)).is_empty());
+        // A new id on the shown file opens at once.
         assert_eq!(
-            a.on_key(key('O'), VP),
-            Action::Browse {
-                url: crate::browser::file_url(&html),
-            }
+            a.on_state_bytes(&open_state(&f[1], "editor", 4)),
+            vec![opened(&f[1], false, 4)]
         );
+        // A write without `open` only shows, and does not forget the id.
+        show(&mut a, Some("1"), &f[0], 10);
+        assert!(a.on_state_bytes(&open_state(&f[0], "editor", 4)).is_empty());
+    }
+
+    #[test]
+    fn open_request_present_at_start_is_done() {
+        let (_d, f) = files(1);
+        let mut a = new_app();
+        let (path, generation) = take_load(a.on_first_state_bytes(&open_state(&f[0], "editor", 7)));
+        assert!(a.on_loaded(text_loaded(&path, generation, 10), VP));
+        assert_eq!(a.take_open(), None);
+        assert!(a.on_state_bytes(&open_state(&f[0], "editor", 7)).is_empty());
+        assert_eq!(
+            a.on_state_bytes(&open_state(&f[0], "editor", 8)),
+            vec![opened(&f[0], false, 8)]
+        );
+    }
+
+    #[test]
+    fn open_request_for_a_missing_file_fails() {
+        let mut a = new_app();
+        let actions = a.on_state_bytes(&open_state(Path::new("/no/such"), "editor", 1));
+        assert_eq!(actions, vec![failed(1, "no such file")]);
+        // A folder without README keeps another file on screen: not opened.
+        let (_d, f) = files(1);
+        let empty = tempfile::tempdir().unwrap();
+        show(&mut a, Some("1"), &f[0], 10);
+        let actions = a.on_state_bytes(&open_state(empty.path(), "editor", 2));
+        assert_eq!(actions, vec![failed(2, "nothing to open")]);
+    }
+
+    #[test]
+    fn a_waiting_request_is_superseded() {
+        let (_d, f) = files(2);
+        let mut a = new_app();
+        let (_, g1) = take_load(a.on_state_bytes(&open_state(&f[0], "editor", 1)));
+        // The display moves on before f1 arrives.
+        let actions = a.on_state_bytes(&state(Some("1"), &f[1]));
+        assert_eq!(actions[0], failed(1, "superseded"));
+        let (path, g2) = take_load(actions);
+        assert!(!a.on_loaded(text_loaded(&f[0], g1, 10), VP));
+        assert!(a.on_loaded(text_loaded(&path, g2, 10), VP));
+        assert_eq!(a.take_open(), None);
+        // A newer request replaces a waiting one.
+        let (_, _) = take_load(a.on_state_bytes(&open_state(&f[0], "editor", 2)));
+        let actions = a.on_state_bytes(&open_state(&f[0], "viewer", 3));
+        assert_eq!(actions, vec![failed(2, "superseded")]);
+        // Another tab reloading the same file keeps request 3 waiting.
+        let bytes = serde_json::to_vec(&serde_json::json!({"tab": "2", "file": f[0]})).unwrap();
+        let (path, generation) = take_load(a.on_state_bytes(&bytes));
+        assert!(a.on_loaded(text_loaded(&path, generation, 10), VP));
+        assert_eq!(a.take_open(), Some(opened(&f[0], true, 3)));
+    }
+
+    #[test]
+    fn opening_a_vanished_file_fails() {
+        let (_d, f) = files(1);
+        let mut a = new_app();
+        show(&mut a, Some("1"), &f[0], 10);
+        let (_, generation) = take_load(a.on_fs_change(&f[0]));
+        let missing = Loaded {
+            generation,
+            path: f[0].clone(),
+            kind: FileKind::Other,
+            content: Content::Missing,
+        };
+        assert!(a.on_loaded(missing, VP));
+        // Still there (unreadable, say): it is opened.
+        assert!(matches!(a.on_key(key('o'), VP), Action::Open { .. }));
+        std::fs::remove_file(&f[0]).unwrap();
         assert_eq!(
             a.on_key(key('o'), VP),
-            Action::Open {
-                path: html,
-                kind: Some(FileKind::Text),
-                alt: false,
-            }
+            Action::Report(OpenReport::failed(None, "no such file"))
+        );
+        assert_eq!(
+            a.on_state_bytes(&open_state(&f[0], "editor", 5)),
+            vec![failed(5, "no such file")]
         );
     }
 }

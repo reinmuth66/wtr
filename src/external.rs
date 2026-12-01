@@ -1,19 +1,10 @@
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use crate::browser::is_html;
 use crate::kind::FileKind;
-
-/// The external viewer for a file: `nvim` normally, a specialised one when `alt` is set.
-pub fn tool_for(kind: FileKind, alt: bool) -> (&'static str, &'static [&'static str]) {
-    match (alt, kind) {
-        (true, FileKind::Csv) => ("csvlens", &[]),
-        (true, FileKind::Tsv) => ("csvlens", &["-t"]),
-        (true, FileKind::Json) => ("fx", &[]),
-        _ => ("nvim", &[]),
-    }
-}
 
 /// The first executable regular file called `name` in the folders of `path_var`.
 pub fn find_in_path(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -41,32 +32,137 @@ pub fn work_dir(file: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Builds, without spawning, the command that opens `path` in its external viewer.
-pub fn build_command(
-    path: &Path,
-    kind: FileKind,
-    alt: bool,
-    path_var: Option<&OsStr>,
-) -> Result<Command, String> {
-    let (tool, args) = tool_for(kind, alt);
-    let exe = find_in_path(tool, path_var).ok_or_else(|| format!("{tool} not found"))?;
+/// Where a file goes when opened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// A TUI tool run in this terminal while the viewer waits.
+    Tui {
+        exe: PathBuf,
+        args: &'static [&'static str],
+    },
+    /// macOS `open`, not waited for.
+    External,
+    /// terminal-browser (`open` when no browser runs).
+    Browse,
+    Failed(String),
+}
+
+/// Decides where `path` opens: `alt` is `O`, otherwise `o` / Enter.
+/// Only text kinds go to a TUI tool; images and the rest go to `open`.
+pub fn plan(path: &Path, kind: FileKind, alt: bool, path_var: Option<&OsStr>) -> Plan {
+    let special: Option<(&'static str, &'static [&'static str])> = match kind {
+        FileKind::Image | FileKind::Other => return Plan::External,
+        _ if !alt => None,
+        FileKind::Text if is_html(path) => return Plan::Browse,
+        FileKind::Csv => Some(("csvlens", &[])),
+        FileKind::Tsv => Some(("csvlens", &["-t"])),
+        FileKind::Json => Some(("fx", &[])),
+        FileKind::Text => None,
+    };
+    if let Some((tool, args)) = special
+        && let Some(exe) = find_in_path(tool, path_var)
+    {
+        return Plan::Tui { exe, args };
+    }
+    match find_in_path("nvim", path_var) {
+        Some(exe) => Plan::Tui { exe, args: &[] },
+        None => Plan::Failed("nvim not found".into()),
+    }
+}
+
+/// The command for a `Plan::Tui`, run where the file's repository is.
+pub fn tui_command(exe: &Path, args: &[&str], path: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(args).arg(path).current_dir(work_dir(path));
-    Ok(cmd)
+    cmd
+}
+
+/// Hands `path` to macOS `open` without waiting for it; a thread reaps it.
+pub fn spawn_open(path: &Path) -> Result<(), String> {
+    let mut child = Command::new("open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("open: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A folder on `PATH` holding executables called `names`.
+    fn bin(names: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for n in names {
+            let p = d.path().join(n);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        d
+    }
+
+    fn tui(d: &tempfile::TempDir, name: &str, args: &'static [&'static str]) -> Plan {
+        Plan::Tui {
+            exe: d.path().join(name),
+            args,
+        }
+    }
+
     #[test]
-    fn tools() {
-        assert_eq!(tool_for(FileKind::Csv, false).0, "nvim");
-        assert_eq!(tool_for(FileKind::Csv, true), ("csvlens", &[][..]));
-        assert_eq!(tool_for(FileKind::Tsv, true), ("csvlens", &["-t"][..]));
-        assert_eq!(tool_for(FileKind::Json, true).0, "fx");
-        assert_eq!(tool_for(FileKind::Image, true).0, "nvim");
-        assert_eq!(tool_for(FileKind::Text, true).0, "nvim");
+    fn plans() {
+        let all = bin(&["nvim", "csvlens", "fx"]);
+        let pv = Some(all.path().as_os_str());
+        let p = |name: &str, kind, alt| plan(Path::new(name), kind, alt, pv);
+        for alt in [false, true] {
+            assert_eq!(p("a.png", FileKind::Image, alt), Plan::External);
+            assert_eq!(p("a.pdf", FileKind::Other, alt), Plan::External);
+            assert_eq!(p("a.txt", FileKind::Text, alt), tui(&all, "nvim", &[]));
+            assert_eq!(p("a.md", FileKind::Text, alt), tui(&all, "nvim", &[]));
+        }
+        assert_eq!(p("a.csv", FileKind::Csv, false), tui(&all, "nvim", &[]));
+        assert_eq!(p("a.csv", FileKind::Csv, true), tui(&all, "csvlens", &[]));
+        assert_eq!(
+            p("a.tsv", FileKind::Tsv, true),
+            tui(&all, "csvlens", &["-t"])
+        );
+        assert_eq!(p("a.json", FileKind::Json, true), tui(&all, "fx", &[]));
+        assert_eq!(p("a.html", FileKind::Text, false), tui(&all, "nvim", &[]));
+        assert_eq!(p("a.HTM", FileKind::Text, true), Plan::Browse);
+    }
+
+    #[test]
+    fn missing_tools_fall_back_to_nvim() {
+        let only = bin(&["nvim"]);
+        let pv = Some(only.path().as_os_str());
+        for (name, kind) in [
+            ("a.csv", FileKind::Csv),
+            ("a.tsv", FileKind::Tsv),
+            ("a.json", FileKind::Json),
+        ] {
+            assert_eq!(
+                plan(Path::new(name), kind, true, pv),
+                tui(&only, "nvim", &[])
+            );
+        }
+        let none = Some(OsStr::new(""));
+        assert_eq!(
+            plan(Path::new("a.json"), FileKind::Json, true, none),
+            Plan::Failed("nvim not found".into())
+        );
+        // `open` and the browser need nothing on PATH.
+        assert_eq!(
+            plan(Path::new("a.png"), FileKind::Image, false, none),
+            Plan::External
+        );
+        assert_eq!(
+            plan(Path::new("a.html"), FileKind::Text, true, none),
+            Plan::Browse
+        );
     }
 
     #[test]
@@ -92,17 +188,5 @@ mod tests {
             Some(d.path().join("r"))
         );
         assert_eq!(work_dir(&d.path().join("a.txt")), d.path());
-    }
-
-    #[test]
-    fn missing_tool_message() {
-        let e = build_command(
-            Path::new("/x/a.json"),
-            FileKind::Json,
-            true,
-            Some(OsStr::new("")),
-        )
-        .unwrap_err();
-        assert_eq!(e, "fx not found");
     }
 }

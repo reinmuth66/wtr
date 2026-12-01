@@ -16,7 +16,8 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub source: Source,
-    pub on_browse: Option<String>,
+    /// Called in place of `terminal-browser`.
+    pub terminal_browser: String,
 }
 
 #[derive(Parser)]
@@ -30,9 +31,9 @@ struct Args {
     /// State file naming the file to show
     #[arg(long, value_name = "PATH")]
     state: Option<PathBuf>,
-    /// Command to run after opening a URL in the browser
-    #[arg(long, value_name = "CMD")]
-    on_browse: Option<String>,
+    /// Program to call in place of terminal-browser
+    #[arg(long, value_name = "CMD", default_value = "terminal-browser")]
+    terminal_browser: String,
     /// File to show
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
@@ -60,7 +61,7 @@ where
     };
     Ok(View {
         source,
-        on_browse: args.on_browse,
+        terminal_browser: args.terminal_browser,
     })
 }
 
@@ -74,7 +75,7 @@ mod tests {
             parse_args(["wtr", "--state", "/tmp/s.json"]).unwrap(),
             View {
                 source: Source::State("/tmp/s.json".into()),
-                on_browse: None,
+                terminal_browser: "terminal-browser".into(),
             }
         );
     }
@@ -83,7 +84,7 @@ mod tests {
     fn positional_file_is_made_absolute() {
         let View {
             source: Source::File(p),
-            on_browse: None,
+            ..
         } = parse_args(["wtr", "a.txt"]).unwrap()
         else {
             panic!()
@@ -92,9 +93,14 @@ mod tests {
     }
 
     #[test]
-    fn on_browse_option() {
-        let v = parse_args(["wtr", "a.txt", "--on-browse", "x"]).unwrap();
-        assert_eq!(v.on_browse.as_deref(), Some("x"));
+    fn terminal_browser_option() {
+        let v = parse_args(["wtr", "a.txt", "--terminal-browser", "/bin/tb"]).unwrap();
+        assert_eq!(v.terminal_browser, "/bin/tb");
+    }
+
+    #[test]
+    fn on_browse_is_gone() {
+        assert!(parse_args(["wtr", "a.txt", "--on-browse", "x"]).is_err());
     }
 
     #[test]

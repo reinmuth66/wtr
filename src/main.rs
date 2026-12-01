@@ -19,13 +19,14 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 
 use wtr::app::{Action, App, Body, Shown, Viewport};
-use wtr::browser::{self, BrowserCmd};
+use wtr::browser::{self, BrowserCmd, file_url};
 use wtr::cli::{Source, View, parse_args};
 use wtr::event::AppEvent;
-use wtr::external::build_command;
+use wtr::external::{Plan, plan, spawn_open, tui_command};
 use wtr::highlight::Highlighter;
 use wtr::kind::{FileKind, SNIFF_LEN, classify};
 use wtr::loader::spawn_load;
+use wtr::status::{OpenReport, Phase, write_status};
 // `header_line` is not used while the header line is off (issue #1).
 // use wtr::view::header_line;
 use wtr::view::{LinesView, TextView, info_lines, message_line, no_file_line};
@@ -319,7 +320,7 @@ impl Viewer {
         let terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
         let picker = make_picker();
         let input = Input::start(tx.clone())?;
-        let browser = browser::start(std::env::var_os("PATH"), view.on_browse, tx.clone());
+        let browser = browser::start(std::env::var_os("PATH"), view.terminal_browser, tx.clone());
         let (state, file) = match view.source {
             Source::State(p) => (Some(normalize(&p)), None),
             Source::File(f) => (None, Some(normalize(&f))),
@@ -344,7 +345,7 @@ impl Viewer {
             Some(p) => normalize_state(&std::fs::read(p).unwrap_or_default()),
             None => file.as_deref().map(file_state).unwrap_or_default(),
         };
-        let actions = v.app.on_state_bytes(&first);
+        let actions = v.app.on_first_state_bytes(&first);
         v.sync_watch();
         v.act_all(actions)?;
         Ok(v)
@@ -407,10 +408,13 @@ impl Viewer {
                 // A symlink may now point elsewhere: let the next
                 // `sync_watch` read the links again.
                 self.watching.clear();
-                Ok(false)
+                match self.app.take_open() {
+                    Some(action) => self.act(action),
+                    None => Ok(false),
+                }
             }
-            AppEvent::Message(m) => {
-                self.app.set_message(Some(m));
+            AppEvent::Opened(r) => {
+                self.report(r);
                 Ok(false)
             }
         }
@@ -461,39 +465,82 @@ impl Viewer {
         match action {
             Action::None => {}
             Action::Load { path, generation } => spawn_load(path, generation, self.tx.clone()),
-            Action::Open { path, kind, alt } => {
+            Action::Open {
+                path,
+                kind,
+                alt,
+                id,
+            } => {
                 let kind = kind.unwrap_or_else(|| sniff_kind(&path));
-                self.open_external(&path, kind, alt)?;
+                self.open(path, kind, alt, id)?;
             }
-            Action::Browse { url } => {
-                let _ = self.browser.send(BrowserCmd::Open {
-                    tab: self.app.tab(),
-                    url,
-                });
-            }
+            Action::Report(r) => self.report(r),
             Action::Quit => return Ok(true),
         }
         Ok(false)
     }
 
-    fn open_external(&mut self, path: &Path, kind: FileKind, alt: bool) -> io::Result<()> {
-        let mut cmd = match build_command(path, kind, alt, std::env::var_os("PATH").as_deref()) {
-            Ok(cmd) => cmd,
-            Err(m) => {
-                self.app.set_message(Some(m));
-                return Ok(());
+    fn open(
+        &mut self,
+        path: PathBuf,
+        kind: FileKind,
+        alt: bool,
+        id: Option<u64>,
+    ) -> io::Result<()> {
+        match plan(&path, kind, alt, std::env::var_os("PATH").as_deref()) {
+            Plan::Tui { exe, args } => self.run_tui(&path, &exe, args, id)?,
+            Plan::External => self.report(match spawn_open(&path) {
+                Ok(()) => OpenReport::new(id, Phase::External),
+                Err(e) => OpenReport::failed(id, e),
+            }),
+            // The browser thread answers with `AppEvent::Opened`.
+            Plan::Browse => {
+                let _ = self.browser.send(BrowserCmd::Open {
+                    tab: self.app.tab(),
+                    url: file_url(&path),
+                    path,
+                    id,
+                });
             }
-        };
+            Plan::Failed(m) => self.report(OpenReport::failed(id, m)),
+        }
+        Ok(())
+    }
+
+    /// Runs a TUI tool in this terminal and waits for it.
+    fn run_tui(
+        &mut self,
+        path: &Path,
+        exe: &Path,
+        args: &[&str],
+        id: Option<u64>,
+    ) -> io::Result<()> {
+        let mut cmd = tui_command(exe, args, path);
         self.input.pause();
         leave()?;
+        // Written once the terminal is the tool's, so a failed `leave` does
+        // not leave `started` behind.
+        self.report(OpenReport::new(id, Phase::Started));
         let status = cmd.status();
         enter()?;
         self.input.resume();
         self.redraw_all()?;
-        if let Err(e) = status {
-            self.app.set_message(Some(e.to_string()));
-        }
+        self.report(match status {
+            Ok(_) => OpenReport::new(id, Phase::Ended),
+            Err(e) => OpenReport::failed(id, e.to_string()),
+        });
         Ok(())
+    }
+
+    /// Shows a failure as a message and, when following a state file,
+    /// writes the report to `status.json` next to it.
+    fn report(&mut self, r: OpenReport) {
+        if let Some(m) = &r.message {
+            self.app.set_message(Some(m.clone()));
+        }
+        if let Some(dir) = self.state.as_deref().and_then(Path::parent) {
+            let _ = write_status(dir, &r);
+        }
     }
 
     /// Clears the screen and the previous frame, so the next draw sends every

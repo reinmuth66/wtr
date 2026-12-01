@@ -516,9 +516,11 @@ impl Viewer {
         id: Option<u64>,
     ) -> io::Result<()> {
         let mut cmd = tui_command(exe, args, path);
-        self.report(OpenReport::new(id, Phase::Started));
         self.input.pause();
         leave()?;
+        // Written once the terminal is the tool's, so a failed `leave` does
+        // not leave `started` behind.
+        self.report(OpenReport::new(id, Phase::Started));
         let status = cmd.status();
         enter()?;
         self.input.resume();

@@ -263,8 +263,13 @@ impl App {
                 }
             }
         };
-        // The display moved away from the file a request is waiting for.
-        if (missing || file_action != Action::None || request.is_some())
+        // The display moved away from the file a request is waiting for (a
+        // new tab reloading the same file keeps it waiting).
+        let same_file = matches!(
+            (&file_action, &self.open_wait),
+            (Action::Load { path, .. }, Some((w, _))) if path == w
+        );
+        if (missing || (file_action != Action::None && !same_file) || request.is_some())
             && let Some((_, o)) = self.open_wait.take()
         {
             actions.push(Action::Report(OpenReport::failed(Some(o.id), "superseded")));
@@ -431,10 +436,12 @@ impl App {
     /// request (`id`) is always answered.
     fn open_shown(&self, alt: bool, id: Option<u64>) -> Action {
         match &self.shown {
+            // An unreadable file also loads as `Missing`; only a gone one is refused.
             Some(Shown {
                 body: Body::Missing,
+                path,
                 ..
-            }) => Action::Report(OpenReport::failed(id, "no such file")),
+            }) if !path.exists() => Action::Report(OpenReport::failed(id, "no such file")),
             Some(s) => Action::Open {
                 path: s.path.clone(),
                 kind: Some(s.kind),
@@ -966,6 +973,11 @@ mod tests {
         let (_, _) = take_load(a.on_state_bytes(&open_state(&f[0], "editor", 2)));
         let actions = a.on_state_bytes(&open_state(&f[0], "viewer", 3));
         assert_eq!(actions, vec![failed(2, "superseded")]);
+        // Another tab reloading the same file keeps request 3 waiting.
+        let bytes = serde_json::to_vec(&serde_json::json!({"tab": "2", "file": f[0]})).unwrap();
+        let (path, generation) = take_load(a.on_state_bytes(&bytes));
+        assert!(a.on_loaded(text_loaded(&path, generation, 10), VP));
+        assert_eq!(a.take_open(), Some(opened(&f[0], true, 3)));
     }
 
     #[test]
@@ -981,13 +993,16 @@ mod tests {
             content: Content::Missing,
         };
         assert!(a.on_loaded(missing, VP));
-        assert_eq!(
-            a.on_state_bytes(&open_state(&f[0], "editor", 5)),
-            vec![failed(5, "no such file")]
-        );
+        // Still there (unreadable, say): it is opened.
+        assert!(matches!(a.on_key(key('o'), VP), Action::Open { .. }));
+        std::fs::remove_file(&f[0]).unwrap();
         assert_eq!(
             a.on_key(key('o'), VP),
             Action::Report(OpenReport::failed(None, "no such file"))
+        );
+        assert_eq!(
+            a.on_state_bytes(&open_state(&f[0], "editor", 5)),
+            vec![failed(5, "no such file")]
         );
     }
 }
